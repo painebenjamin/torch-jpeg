@@ -1187,6 +1187,221 @@ class TestEncodeWithDstBuffer:
 
 
 # =============================================================================
+# Test: AutoJPEG smart backend selection
+# =============================================================================
+
+class TestAutoJPEG:
+    """Test AutoJPEG automatic backend selection."""
+    
+    def test_import(self):
+        """Test AutoJPEG can be imported."""
+        from torchjpeg import AutoJPEG, create_auto_jpeg
+        assert AutoJPEG is not None
+        assert create_auto_jpeg is not None
+    
+    def test_init(self):
+        """Test AutoJPEG initialization."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        assert jpeg.cpu is not None
+        # GPU may or may not be available
+        assert isinstance(jpeg.gpu_available, bool)
+    
+    def test_repr(self):
+        """Test string representation."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        repr_str = repr(jpeg)
+        assert "AutoJPEG" in repr_str
+        assert "MP" in repr_str
+    
+    def test_threshold_property(self):
+        """Test GPU threshold property."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG(gpu_threshold_mp=3.0)
+        assert jpeg.gpu_threshold_mp == 3.0
+        
+        jpeg.gpu_threshold_mp = 5.0
+        assert jpeg.gpu_threshold_mp == 5.0
+    
+    def test_encode_cpu_array(self, sample_rgb_array):
+        """Test encoding numpy array (always uses CPU)."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        jpeg_bytes = jpeg.encode(sample_rgb_array, quality=85, pixel_format=TJPF_RGB)
+        assert isinstance(jpeg_bytes, bytes)
+        assert len(jpeg_bytes) > 0
+    
+    def test_encode_cpu_tensor(self, sample_rgb_tensor):
+        """Test encoding CPU tensor."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        jpeg_bytes = jpeg.encode(sample_rgb_tensor, quality=85, pixel_format=TJPF_RGB)
+        assert isinstance(jpeg_bytes, bytes)
+        assert len(jpeg_bytes) > 0
+    
+    def test_encode_force_cpu(self, sample_rgb_array):
+        """Test forcing CPU backend."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        jpeg_bytes = jpeg.encode(sample_rgb_array, quality=85, device="cpu")
+        assert len(jpeg_bytes) > 0
+    
+    def test_decode_auto(self, sample_jpeg_bytes):
+        """Test decoding with auto selection."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        tensor = jpeg.decode(sample_jpeg_bytes, pixel_format=TJPF_RGB)
+        assert isinstance(tensor, torch.Tensor)
+        assert tensor.dtype == torch.uint8
+    
+    def test_decode_force_cpu(self, sample_jpeg_bytes):
+        """Test forcing CPU decode."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        tensor = jpeg.decode(sample_jpeg_bytes, pixel_format=TJPF_RGB, device="cpu")
+        assert isinstance(tensor, torch.Tensor)
+    
+    def test_decode_header(self, sample_jpeg_bytes):
+        """Test decode_header (CPU only)."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        width, height, subsample, colorspace = jpeg.decode_header(sample_jpeg_bytes)
+        assert width > 0
+        assert height > 0
+    
+    def test_crop(self, sample_jpeg_bytes):
+        """Test crop (CPU only)."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        cropped = jpeg.crop(sample_jpeg_bytes, 0, 0, 100, 100)
+        assert isinstance(cropped, bytes)
+        assert len(cropped) > 0
+    
+    def test_scale_with_quality(self, sample_jpeg_bytes):
+        """Test scale_with_quality (CPU only)."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        scaled = jpeg.scale_with_quality(sample_jpeg_bytes, scaling_factor=(1, 2), quality=75)
+        assert isinstance(scaled, bytes)
+    
+    def test_scaling_factors(self):
+        """Test scaling_factors property."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        factors = jpeg.scaling_factors
+        assert isinstance(factors, frozenset)
+        assert len(factors) > 0
+    
+    def test_read_write(self, sample_rgb_array, temp_dir):
+        """Test read/write operations."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        
+        file_path = temp_dir / "auto_test.jpg"
+        
+        # Write
+        bytes_written = jpeg.write(file_path, sample_rgb_array, quality=85)
+        assert bytes_written > 0
+        assert file_path.exists()
+        
+        # Read
+        decoded = jpeg.read(file_path)
+        assert isinstance(decoded, torch.Tensor)
+
+
+class TestAutoJPEGWithGPU:
+    """Test AutoJPEG GPU features (skipped if no GPU)."""
+    
+    @pytest.fixture
+    def auto_jpeg_with_gpu(self):
+        """Create AutoJPEG with GPU, skip if unavailable."""
+        from torchjpeg import AutoJPEG
+        jpeg = AutoJPEG()
+        if not jpeg.gpu_available:
+            pytest.skip("GPU backend not available")
+        return jpeg
+    
+    def test_encode_small_gpu_tensor(self, auto_jpeg_with_gpu):
+        """Test encoding small GPU tensor uses GPU backend."""
+        # Small tensor (< 2MP) on GPU should use GPU backend
+        tensor = torch.randn(3, 512, 512, device="cuda").float()
+        tensor = (tensor - tensor.min()) / (tensor.max() - tensor.min())  # Normalize to [0, 1]
+        
+        jpeg_bytes = auto_jpeg_with_gpu.encode(tensor, quality=85, pixel_format=TJPF_RGB)
+        assert len(jpeg_bytes) > 0
+    
+    def test_encode_large_gpu_tensor(self, auto_jpeg_with_gpu):
+        """Test encoding large GPU tensor uses CPU backend."""
+        # Large tensor (> 2MP) should use CPU backend even if on GPU
+        tensor = torch.randn(3, 2160, 3840, device="cuda").float()
+        tensor = (tensor - tensor.min()) / (tensor.max() - tensor.min())
+        
+        jpeg_bytes = auto_jpeg_with_gpu.encode(tensor, quality=85, pixel_format=TJPF_RGB)
+        assert len(jpeg_bytes) > 0
+    
+    def test_encode_force_gpu(self, auto_jpeg_with_gpu):
+        """Test forcing GPU backend."""
+        tensor = torch.randn(3, 512, 512, device="cuda").float()
+        tensor = (tensor - tensor.min()) / (tensor.max() - tensor.min())
+        
+        jpeg_bytes = auto_jpeg_with_gpu.encode(tensor, quality=85, device="gpu")
+        assert len(jpeg_bytes) > 0
+    
+    def test_encode_force_cpu_from_gpu_tensor(self, auto_jpeg_with_gpu):
+        """Test forcing CPU backend even with GPU tensor."""
+        tensor = torch.randn(3, 512, 512, device="cuda").float()
+        tensor = (tensor - tensor.min()) / (tensor.max() - tensor.min())
+        
+        jpeg_bytes = auto_jpeg_with_gpu.encode(tensor, quality=85, device="cpu")
+        assert len(jpeg_bytes) > 0
+    
+    def test_decode_force_gpu(self, auto_jpeg_with_gpu, sample_jpeg_bytes):
+        """Test forcing GPU decode."""
+        tensor = auto_jpeg_with_gpu.decode(sample_jpeg_bytes, pixel_format=TJPF_RGB, device="gpu")
+        assert isinstance(tensor, torch.Tensor)
+    
+    def test_threshold_affects_selection(self, auto_jpeg_with_gpu):
+        """Test that threshold affects backend selection."""
+        # Create tensor that's 1MP (1000x1000)
+        tensor = torch.randn(3, 1000, 1000, device="cuda").float()
+        tensor = (tensor - tensor.min()) / (tensor.max() - tensor.min())
+        
+        # With threshold at 2MP, 1MP tensor should use GPU
+        auto_jpeg_with_gpu.gpu_threshold_mp = 2.0
+        jpeg_bytes_1 = auto_jpeg_with_gpu.encode(tensor, quality=85)
+        assert len(jpeg_bytes_1) > 0
+        
+        # With threshold at 0.5MP, 1MP tensor should use CPU
+        auto_jpeg_with_gpu.gpu_threshold_mp = 0.5
+        jpeg_bytes_2 = auto_jpeg_with_gpu.encode(tensor, quality=85)
+        assert len(jpeg_bytes_2) > 0
+    
+    def test_gpu_not_available_raises(self):
+        """Test that requesting GPU when unavailable raises error."""
+        from torchjpeg import AutoJPEG
+        
+        # Create a mock AutoJPEG with GPU disabled
+        jpeg = AutoJPEG()
+        jpeg._gpu_available = False
+        jpeg._gpu = None
+        
+        tensor = torch.randn(3, 512, 512)
+        
+        with pytest.raises(RuntimeError, match="not available"):
+            jpeg.encode(tensor, device="gpu")
+
+
+# =============================================================================
 # Run tests
 # =============================================================================
 

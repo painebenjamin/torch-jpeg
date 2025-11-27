@@ -20,6 +20,7 @@ Licensed under the MIT License.
 import torch  # noqa: F401
 
 from torchjpeg.jpeg import JPEG
+from torchjpeg.api import TorchJPEG, create_torch_jpeg
 from torchjpeg.constants import (
     # Pixel formats (shared between CPU and GPU)
     TJPF_RGB,
@@ -78,6 +79,8 @@ __credits__ = [
 
 __all__ = [
     "JPEG",
+    "TorchJPEG",
+    "create_torch_jpeg",
     # Pixel formats
     "TJPF_RGB",
     "TJPF_BGR",
