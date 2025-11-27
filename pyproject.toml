@@ -1,0 +1,82 @@
+[build-system]
+requires = [
+    "setuptools>=64",
+    "wheel",
+    "numpy>=1.17",
+    "torch>=2.0",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-jpeg"
+# Version is set dynamically in setup.py
+dynamic = ["version"]
+description = "Unified JPEG encoding/decoding with PyTorch support. CPU (libjpeg-turbo) and GPU (nvJPEG) backends."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.8"
+authors = [
+    { name = "Benjamin Paine", email = "painebenjamin@gmail.com" },
+    { name = "Lilo Huang", email = "kuso.cc@gmail.com" },
+    { name = "Jason Dsouza" },
+    { name = "Usingnet", email = "developer@usingnet.com" },
+]
+keywords = [
+    "torch-jpeg",
+    "torchjpeg",
+    "turbojpeg",
+    "nvjpeg",
+    "libjpeg-turbo",
+    "pytorch",
+    "torch",
+    "jpeg",
+    "jpg",
+    "encode",
+    "decode",
+    "cpu",
+    "gpu",
+    "nvidia",
+    "cuda",
+    "fast",
+    "hardware acceleration",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+dependencies = [
+    "numpy>=1.17",
+    "torch>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pillow",
+]
+
+[project.urls]
+Homepage = "https://github.com/painebenjamin/torch-jpeg"
+Repository = "https://github.com/painebenjamin/torch-jpeg"
+Issues = "https://github.com/painebenjamin/torch-jpeg/issues"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["torchjpeg", "torchjpeg_libs*"]
+
+[tool.setuptools.package-data]
+"torchjpeg_libs" = ["*.so*", "*.dylib", "*.dll"]
+

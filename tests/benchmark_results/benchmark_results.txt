@@ -1,0 +1,57 @@
+TorchJPEG Performance Benchmark Results
+============================================================
+
+System Information:
+----------------------------------------
+  CPU: Intel(R) Xeon(R) Platinum 8468
+  GPU: NVIDIA H100 80GB HBM3
+  Python: 3.11.14
+  PyTorch: 2.9.1+cu128
+  TorchJPEG: 0.1.0
+  OpenCV: 4.12.0
+  PIL: 12.0.0
+  OS: Linux 5.15.0-161-generic
+  RAM: 196.6 GB
+
+Benchmark Configuration:
+----------------------------------------
+  Warmup iterations: 5
+  Benchmark iterations: 50
+  JPEG quality: 85
+  Metric: Median latency (ms)
+
+DECODE Results (ms):
+----------------------------------------
+Resolution  PIL               OpenCV            TurboJPEG (CPU)   nvJPEG (GPU)      
+512x512     4.337             3.186             2.818             7.833             
+768x768     3.595             2.754             2.447             7.614             
+1024x1024   3.917             3.243             2.932             8.040             
+1440x768    4.831             3.212             2.760             8.175             
+1920x1080   7.496             6.062             5.537             14.907            
+2560x1440   14.405            9.298             8.599             25.831            
+3840x2160   26.416            20.006            17.675            55.591            
+
+ENCODE Results (ms):
+----------------------------------------
+Resolution  PIL               OpenCV            TurboJPEG (CPU)   nvJPEG (GPU)      
+512x512     2.792             2.648             3.293             4.384             
+768x768     2.709             2.612             3.113             4.459             
+1024x1024   3.070             2.978             3.596             4.272             
+1440x768    3.019             2.922             3.542             4.497             
+1920x1080   5.569             5.475             6.696             8.707             
+2560x1440   9.557             8.868             11.064            22.588            
+3840x2160   20.128            19.763            23.927            54.831            
+
+
+Speedup vs PIL:
+----------------------------------------
+
+DECODE Speedup:
+  OpenCV: 1.35x faster (avg)
+  TurboJPEG (CPU): 1.52x faster (avg)
+  nvJPEG (GPU): 0.52x faster (avg)
+
+ENCODE Speedup:
+  OpenCV: 1.04x faster (avg)
+  TurboJPEG (CPU): 0.85x faster (avg)
+  nvJPEG (GPU): 0.58x faster (avg)

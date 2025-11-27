@@ -1,0 +1,19 @@
+# Include documentation and license
+include README.md
+include LICENSE
+include Makefile
+
+# Include C++ source files for GPU extension
+include torchjpeg_cuda.cpp
+recursive-include src *.cpp *.hpp *.h
+recursive-include include *.hpp *.h
+
+# Include bundled libraries if present
+recursive-include torchjpeg_libs *.so* *.dylib *.dll
+
+# Exclude build artifacts
+global-exclude __pycache__
+global-exclude *.py[cod]
+global-exclude *.so
+global-exclude .git*
+
