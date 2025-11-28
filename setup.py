@@ -28,7 +28,7 @@ from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
 # Base version - suffixes will be appended for CUDA/torch version
-BASE_VERSION = "0.1.0"
+BASE_VERSION = "0.1.2"
 
 
 def get_cuda_version():

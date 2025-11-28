@@ -25,6 +25,7 @@
 #include <numpy/arrayobject.h>
 #include <torch/torch.h>
 #include <torch/extension.h>
+#include <nvjpeg.h>
 #include "JpegCoder.hpp"
 
 // TurboJPEG-compatible pixel format constants
@@ -126,6 +127,11 @@ static PyObject* NvJpeg_decode(NvJpeg* Self, PyObject* Argvs)
 // Cached torch.Tensor type for faster type checking
 static PyObject* torch_tensor_type = NULL;
 
+// Pinned memory pool for fast GPU->CPU transfers
+static unsigned char* pinned_buffer = nullptr;
+static size_t pinned_buffer_size = 0;
+static cudaStream_t encode_stream = nullptr;
+
 // Helper function to get torch.Tensor type (lazy initialization)
 static PyObject* get_torch_tensor_type() {
     if (torch_tensor_type == NULL) {
@@ -146,6 +152,48 @@ static bool is_torch_tensor(PyObject* obj) {
         return false;
     }
     return PyObject_IsInstance(obj, tensor_type) == 1;
+}
+
+// Ensure pinned buffer is large enough
+static bool ensure_pinned_buffer(size_t required_size) {
+    if (pinned_buffer != nullptr && pinned_buffer_size >= required_size) {
+        return true;
+    }
+    
+    // Free old buffer
+    if (pinned_buffer != nullptr) {
+        cudaFreeHost(pinned_buffer);
+        pinned_buffer = nullptr;
+        pinned_buffer_size = 0;
+    }
+    
+    // Allocate new buffer with some headroom
+    size_t alloc_size = required_size + (required_size / 4);  // 25% headroom
+    cudaError_t err = cudaMallocHost(reinterpret_cast<void**>(&pinned_buffer), alloc_size);
+    if (err != cudaSuccess) {
+        return false;
+    }
+    pinned_buffer_size = alloc_size;
+    
+    // Create stream if needed
+    if (encode_stream == nullptr) {
+        cudaStreamCreate(&encode_stream);
+    }
+    
+    return true;
+}
+
+// Cleanup pinned resources
+static void cleanup_pinned_resources() {
+    if (pinned_buffer != nullptr) {
+        cudaFreeHost(pinned_buffer);
+        pinned_buffer = nullptr;
+        pinned_buffer_size = 0;
+    }
+    if (encode_stream != nullptr) {
+        cudaStreamDestroy(encode_stream);
+        encode_stream = nullptr;
+    }
 }
 
 // Helper function to convert PyTorch tensor (CHW float/uint8) to HWC uint8 numpy array for encoding
@@ -211,10 +259,9 @@ static PyArrayObject* torch_tensor_to_hwc_uint8(PyObject* tensor_obj) {
         return NULL;
     }
     
-    // Permute from CHW to HWC and convert RGB to BGR
-    // PyTorch/torchvision uses RGB, but nvjpeg encoder expects BGR (like OpenCV)
+    // Permute from CHW to HWC (keep RGB order for TurboJPEG CPU backend)
+    // Note: We do NOT convert RGB->BGR here - TurboJPEG accepts RGB when pixel_format=TJPF_RGB
     uint8_tensor = uint8_tensor.permute({1, 2, 0}).contiguous();
-    uint8_tensor = uint8_tensor.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::tensor({2, 1, 0})}).contiguous();
     
     // Create numpy array from tensor data
     npy_intp dims[3] = {(npy_intp)H, (npy_intp)W, 3};
@@ -225,6 +272,191 @@ static PyArrayObject* torch_tensor_to_hwc_uint8(PyObject* tensor_obj) {
     
     // Copy data to numpy array
     memcpy(PyArray_DATA((PyArrayObject*)arr), uint8_tensor.data_ptr<uint8_t>(), H * W * 3);
+    
+    return (PyArrayObject*)arr;
+}
+
+// Optimized GPU tensor encoding: keep all preprocessing on GPU, pass directly to nvJPEG
+// This avoids the CPU round-trip for GPU tensors
+static JpegCoderImage* gpu_tensor_to_nvjpeg_image(PyObject* tensor_obj) {
+    torch::Tensor tensor = THPVariable_Unpack(tensor_obj);
+    
+    // Check tensor dimensions
+    int ndim = tensor.dim();
+    if (ndim == 4) {
+        if (tensor.size(0) != 1) {
+            PyErr_SetString(PyExc_ValueError, "For 4D tensors (NCHW), batch size must be 1");
+            return NULL;
+        }
+        tensor = tensor.squeeze(0);
+        ndim = 3;
+    }
+    
+    if (ndim != 3) {
+        PyErr_SetString(PyExc_ValueError, "Tensor must be 3D (CHW) or 4D (NCHW with N=1)");
+        return NULL;
+    }
+    
+    int64_t C = tensor.size(0);
+    int64_t H = tensor.size(1);
+    int64_t W = tensor.size(2);
+    
+    if (C != 3) {
+        PyErr_SetString(PyExc_ValueError, "Tensor must have 3 channels (CHW format)");
+        return NULL;
+    }
+    
+    // Keep on GPU for all processing
+    bool was_on_gpu = tensor.is_cuda();
+    if (!was_on_gpu) {
+        tensor = tensor.cuda();
+    }
+    
+    // Convert to uint8 on GPU (this is the key optimization)
+    torch::Tensor uint8_tensor;
+    if (tensor.is_floating_point()) {
+        // All float -> uint8 conversion stays on GPU
+        // Convert to float32 first for safe arithmetic (bfloat16/float16 can't represent 255.0 precisely)
+        torch::Tensor float_tensor = tensor.to(torch::kFloat32);
+        
+        // Detect range: check min value
+        float min_val = float_tensor.min().item<float>();
+        
+        // If min is negative, assume [-1, 1] range
+        if (min_val < 0) {
+            float_tensor = (float_tensor + 1.0f) / 2.0f;
+        }
+        
+        // Scale to [0, 255] and clamp
+        float_tensor = float_tensor.mul(255.0f).clamp(0.0f, 255.0f);
+        
+        // Convert to uint8 on GPU
+        uint8_tensor = float_tensor.to(torch::kUInt8);
+    } else if (tensor.dtype() == torch::kUInt8) {
+        uint8_tensor = tensor;
+    } else {
+        PyErr_SetString(PyExc_ValueError, "Tensor dtype must be floating point or uint8");
+        return NULL;
+    }
+    
+    // Permute CHW -> HWC on GPU
+    uint8_tensor = uint8_tensor.permute({1, 2, 0}).contiguous();
+    
+    // Convert RGB -> BGR on GPU (nvjpeg expects BGRI format)
+    uint8_tensor = uint8_tensor.index({torch::indexing::Slice(), torch::indexing::Slice(), torch::tensor({2, 1, 0}, tensor.options().dtype(torch::kLong))}).contiguous();
+    
+    // Create nvjpeg image and copy GPU data directly
+    JpegCoderImage* img = new JpegCoderImage(W, H, 3, JPEGCODER_CSS_444);
+    
+    // Direct GPU-to-GPU copy (the tensor is already on GPU, img buffer is on GPU)
+    cudaError_t err = cudaMemcpy(
+        ((nvjpegImage_t*)(img->img))->channel[0],
+        uint8_tensor.data_ptr<uint8_t>(),
+        H * W * 3,
+        cudaMemcpyDeviceToDevice
+    );
+    
+    if (err != cudaSuccess) {
+        delete img;
+        PyErr_Format(PyExc_RuntimeError, "CUDA memcpy failed: %s", cudaGetErrorString(err));
+        return NULL;
+    }
+    
+    return img;
+}
+
+// Fast encode using pinned memory for CPU-bound path
+// Returns numpy array ready for TurboJPEG
+static PyArrayObject* gpu_tensor_to_hwc_uint8_pinned(PyObject* tensor_obj) {
+    torch::Tensor tensor = THPVariable_Unpack(tensor_obj);
+    
+    // Check tensor dimensions
+    int ndim = tensor.dim();
+    if (ndim == 4) {
+        if (tensor.size(0) != 1) {
+            PyErr_SetString(PyExc_ValueError, "For 4D tensors (NCHW), batch size must be 1");
+            return NULL;
+        }
+        tensor = tensor.squeeze(0);
+        ndim = 3;
+    }
+    
+    if (ndim != 3) {
+        PyErr_SetString(PyExc_ValueError, "Tensor must be 3D (CHW) or 4D (NCHW with N=1)");
+        return NULL;
+    }
+    
+    int64_t C = tensor.size(0);
+    int64_t H = tensor.size(1);
+    int64_t W = tensor.size(2);
+    
+    if (C != 3) {
+        PyErr_SetString(PyExc_ValueError, "Tensor must have 3 channels (CHW format)");
+        return NULL;
+    }
+    
+    size_t buffer_size = H * W * 3;
+    
+    // Ensure pinned buffer is ready
+    if (!ensure_pinned_buffer(buffer_size)) {
+        // Fall back to non-pinned path
+        return torch_tensor_to_hwc_uint8(tensor_obj);
+    }
+    
+    // Keep on GPU for all processing
+    bool was_on_gpu = tensor.is_cuda();
+    if (!was_on_gpu) {
+        // For CPU tensors, use regular path
+        return torch_tensor_to_hwc_uint8(tensor_obj);
+    }
+    
+    // Convert to uint8 on GPU
+    torch::Tensor uint8_tensor;
+    if (tensor.is_floating_point()) {
+        torch::Tensor float_tensor = tensor.to(torch::kFloat32);
+        float min_val = float_tensor.min().item<float>();
+        if (min_val < 0) {
+            float_tensor = (float_tensor + 1.0f) / 2.0f;
+        }
+        float_tensor = float_tensor.mul(255.0f).clamp(0.0f, 255.0f);
+        uint8_tensor = float_tensor.to(torch::kUInt8);
+    } else if (tensor.dtype() == torch::kUInt8) {
+        uint8_tensor = tensor;
+    } else {
+        PyErr_SetString(PyExc_ValueError, "Tensor dtype must be floating point or uint8");
+        return NULL;
+    }
+    
+    // Permute CHW -> HWC on GPU (keep RGB order for TurboJPEG CPU backend)
+    // Note: Unlike nvJPEG path, we do NOT convert RGB->BGR here since TurboJPEG
+    // accepts RGB when pixel_format=TJPF_RGB
+    uint8_tensor = uint8_tensor.permute({1, 2, 0}).contiguous();
+    
+    // Async copy to pinned memory
+    cudaError_t err = cudaMemcpyAsync(
+        pinned_buffer,
+        uint8_tensor.data_ptr<uint8_t>(),
+        buffer_size,
+        cudaMemcpyDeviceToHost,
+        encode_stream
+    );
+    
+    if (err != cudaSuccess) {
+        PyErr_Format(PyExc_RuntimeError, "CUDA async memcpy failed: %s", cudaGetErrorString(err));
+        return NULL;
+    }
+    
+    // Wait for transfer to complete
+    cudaStreamSynchronize(encode_stream);
+    
+    // Create numpy array and copy from pinned buffer
+    npy_intp dims[3] = {(npy_intp)H, (npy_intp)W, 3};
+    PyObject* arr = PyArray_SimpleNew(3, dims, NPY_UINT8);
+    if (arr == NULL) {
+        return NULL;
+    }
+    
+    memcpy(PyArray_DATA((PyArrayObject*)arr), pinned_buffer, buffer_size);
     
     return (PyArrayObject*)arr;
 }
@@ -249,44 +481,59 @@ static PyObject* NvJpeg_encode(NvJpeg* Self, PyObject* Argvs)
         quality = 100;
     }
 
-    PyArrayObject *vecin = NULL;
-    bool need_decref = false;
+    JpegCoder* m_handle = (JpegCoder*)Self->m_handle;
+    JpegCoderImage* img = NULL;
+    bool tensor_is_cuda = false;
     
-    // Check if input is a torch tensor
+    // Check if input is a torch tensor on GPU - use optimized direct path
     if (is_torch_tensor(input_obj)) {
-        vecin = torch_tensor_to_hwc_uint8(input_obj);
-        if (vecin == NULL) {
-            return NULL;  // Error already set
+        torch::Tensor tensor = THPVariable_Unpack(input_obj);
+        tensor_is_cuda = tensor.is_cuda();
+        
+        if (tensor_is_cuda) {
+            // Optimized path: keep everything on GPU, pass directly to nvJPEG
+            img = gpu_tensor_to_nvjpeg_image(input_obj);
+            if (img == NULL) {
+                return NULL;  // Error already set
+            }
+        } else {
+            // CPU tensor - use regular path
+            PyArrayObject* vecin = torch_tensor_to_hwc_uint8(input_obj);
+            if (vecin == NULL) {
+                return NULL;
+            }
+            
+            PyObject* bytes = PyObject_CallMethod((PyObject*)vecin, "tobytes", NULL);
+            Py_buffer pyBuf;
+            unsigned char* buffer;
+            PyArg_Parse(bytes, "y*", &pyBuf);
+            buffer = (unsigned char*)pyBuf.buf;
+            img = new JpegCoderImage(PyArray_DIM(vecin, 1), PyArray_DIM(vecin, 0), 3, JPEGCODER_CSS_444);
+            img->fill(buffer);
+            PyBuffer_Release(&pyBuf);
+            Py_DECREF(bytes);
+            Py_DECREF(vecin);
         }
-        need_decref = true;
     } else if (PyArray_Check(input_obj)) {
-        vecin = (PyArrayObject*)input_obj;
+        PyArrayObject* vecin = (PyArrayObject*)input_obj;
         
         if (PyArray_NDIM(vecin) != 3){
             PyErr_SetString(PyExc_ValueError, "Parse the argument FAILED! Numpy array must be height*width*channel (HWC format)!");
             return NULL;
         }
+        
+        PyObject* bytes = PyObject_CallMethod((PyObject*)vecin, "tobytes", NULL);
+        Py_buffer pyBuf;
+        unsigned char* buffer;
+        PyArg_Parse(bytes, "y*", &pyBuf);
+        buffer = (unsigned char*)pyBuf.buf;
+        img = new JpegCoderImage(PyArray_DIM(vecin, 1), PyArray_DIM(vecin, 0), 3, JPEGCODER_CSS_444);
+        img->fill(buffer);
+        PyBuffer_Release(&pyBuf);
+        Py_DECREF(bytes);
     } else {
         PyErr_SetString(PyExc_ValueError, "Input must be a numpy array (HWC) or torch tensor (CHW)!");
         return NULL;
-    }
-
-    JpegCoder* m_handle = (JpegCoder*)Self->m_handle;
-
-    PyObject* bytes = PyObject_CallMethod((PyObject*)vecin, "tobytes", NULL);
-
-    Py_buffer pyBuf;
-
-    unsigned char* buffer;
-    PyArg_Parse(bytes, "y*", &pyBuf);
-    buffer = (unsigned char*)pyBuf.buf;
-    auto img = new JpegCoderImage(PyArray_DIM(vecin, 1), PyArray_DIM(vecin, 0), 3, JPEGCODER_CSS_444);
-    img->fill(buffer);
-    PyBuffer_Release(&pyBuf);
-    Py_DECREF(bytes);
-    
-    if (need_decref) {
-        Py_DECREF(vecin);
     }
 
     m_handle->ensureThread(PyThread_get_thread_ident());
@@ -298,6 +545,41 @@ static PyObject* NvJpeg_encode(NvJpeg* Self, PyObject* Argvs)
     delete(img);
     
     return rtn;
+}
+
+// Encode with GPU tensor - returns HWC uint8 buffer via pinned memory for CPU encoding path
+// This is useful when you want to use TurboJPEG (CPU) for encoding but have GPU tensor input
+static PyObject* NvJpeg_prepare_for_cpu_encode(NvJpeg* Self, PyObject* Argvs)
+{
+    PyObject* input_obj;
+    
+    if (!PyArg_ParseTuple(Argvs, "O", &input_obj)){
+        PyErr_SetString(PyExc_ValueError, "Parse the argument FAILED! You should pass a torch tensor (CHW)!");
+        return NULL;
+    }
+
+    if (!is_torch_tensor(input_obj)) {
+        PyErr_SetString(PyExc_ValueError, "Input must be a torch tensor!");
+        return NULL;
+    }
+    
+    torch::Tensor tensor = THPVariable_Unpack(input_obj);
+    
+    if (!tensor.is_cuda()) {
+        // CPU tensor - use regular conversion
+        PyArrayObject* arr = torch_tensor_to_hwc_uint8(input_obj);
+        if (arr == NULL) {
+            return NULL;
+        }
+        return (PyObject*)arr;
+    }
+    
+    // GPU tensor - use pinned memory path
+    PyArrayObject* arr = gpu_tensor_to_hwc_uint8_pinned(input_obj);
+    if (arr == NULL) {
+        return NULL;
+    }
+    return (PyObject*)arr;
 }
 
 static PyObject* NvJpeg_read(NvJpeg* Self, PyObject* Argvs)
@@ -403,10 +685,11 @@ static PyObject* NvJpeg_write(NvJpeg* Self, PyObject* Argvs)
 
 static PyMethodDef NvJpeg_MethodMembers[] =
 {
-        {"encode",  (PyCFunction)NvJpeg_encode,  METH_VARARGS,  "encode jpeg from numpy array (HWC BGR) or torch tensor (CHW RGB)"},
+        {"encode",  (PyCFunction)NvJpeg_encode,  METH_VARARGS,  "encode jpeg from numpy array (HWC BGR) or torch tensor (CHW RGB) - optimized for GPU tensors"},
         {"decode", (PyCFunction)NvJpeg_decode, METH_VARARGS,  "decode jpeg to numpy array (HWC BGR)"},
         {"read", (PyCFunction)NvJpeg_read, METH_VARARGS,  "read jpeg file and decode to numpy array (HWC BGR)"},
         {"write", (PyCFunction)NvJpeg_write, METH_VARARGS,  "encode and write jpeg file from numpy array (HWC BGR) or torch tensor (CHW RGB)"},
+        {"prepare_for_cpu_encode", (PyCFunction)NvJpeg_prepare_for_cpu_encode, METH_VARARGS, "convert GPU tensor to HWC uint8 numpy array using pinned memory for fast CPU encoding"},
         {NULL, NULL, 0, NULL}
 };
 
@@ -421,6 +704,7 @@ static PyTypeObject NvJpeg_ClassInfo =
 
 
 void NvJpeg_module_destroy(void *_){
+    cleanup_pinned_resources();
     JpegCoder::cleanUpEnv();
 }
 

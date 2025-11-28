@@ -202,6 +202,19 @@ class TorchJPEG:
                 return image.cpu()
         return image
     
+    def _prepare_image_for_cpu_fast(self, image: torch.Tensor) -> np.ndarray:
+        """Prepare GPU tensor for CPU backend using optimized pinned memory path.
+        
+        This method performs all dtype/format conversion on GPU and uses pinned
+        memory for fast transfer. Requires GPU backend to be available.
+        """
+        if not self._gpu_available:
+            # Fall back to regular path
+            return self._prepare_image_for_cpu(image)
+        
+        # Use the GPU backend's optimized preparation method
+        return self._gpu.prepare_for_cpu_encode(image)
+    
     def encode(
         self,
         image: Union[torch.Tensor, np.ndarray],
@@ -210,6 +223,7 @@ class TorchJPEG:
         jpeg_subsample: int = TJSAMP_422,
         flags: int = 0,
         device: DeviceOverride = "auto",
+        use_fast_path: bool = True,
     ) -> bytes:
         """
         Encode image to JPEG bytes with automatic backend selection.
@@ -231,6 +245,10 @@ class TorchJPEG:
             Encoding flags (CPU only). Default: 0.
         device : str, optional
             Backend override: "auto", "cpu", or "gpu". Default: "auto".
+        use_fast_path : bool, optional
+            Use optimized fast path for GPU tensors. Default: True.
+            When True and using CPU backend with GPU tensor input,
+            uses pinned memory and GPU-side preprocessing for faster transfer.
         
         Returns
         -------
@@ -241,7 +259,10 @@ class TorchJPEG:
         
         # If using CPU backend with GPU tensor, need to prepare the image
         if backend is self._cpu and isinstance(image, torch.Tensor) and image.is_cuda:
-            image = self._prepare_image_for_cpu(image)
+            if use_fast_path and self._gpu_available:
+                image = self._prepare_image_for_cpu_fast(image)
+            else:
+                image = self._prepare_image_for_cpu(image)
         
         return backend.encode(
             image,
@@ -250,6 +271,71 @@ class TorchJPEG:
             jpeg_subsample=jpeg_subsample,
             flags=flags,
         )
+    
+    def encode_fast(
+        self,
+        image: torch.Tensor,
+        quality: int = 85,
+        jpeg_subsample: int = TJSAMP_422,
+    ) -> bytes:
+        """
+        Fast JPEG encoding optimized for GPU tensors (CHW bfloat16/float/uint8).
+        
+        This method is specifically optimized for the common ML inference case:
+        - CHW float/bfloat16 tensor on GPU in [0, 1] or [-1, 1] range
+        - Uses GPU-side preprocessing (dtype conversion, permutation, format conversion)
+        - Uses nvJPEG for GPU encoding OR pinned memory for fast CPU encoding
+        
+        When GPU is busy (e.g., during model inference), this may route to CPU
+        (TurboJPEG) backend with optimized pinned memory transfer.
+        
+        Parameters
+        ----------
+        image : torch.Tensor
+            CHW tensor on GPU. Supports:
+            - float32, float16, bfloat16 in [0, 1] or [-1, 1] range
+            - uint8 in [0, 255] range
+        quality : int, optional
+            JPEG quality (1-100). Default: 85.
+        jpeg_subsample : int, optional
+            Chrominance subsampling. Default: TJSAMP_422.
+        
+        Returns
+        -------
+        bytes
+            JPEG encoded image data.
+        
+        Notes
+        -----
+        This method assumes RGB pixel format for input.
+        For maximum speed with GPU tensors, all preprocessing is done on GPU:
+        - bfloat16/float16/float32 -> uint8 conversion on GPU
+        - CHW -> HWC permutation on GPU
+        - RGB -> BGR conversion on GPU
+        - For nvJPEG: direct GPU buffer pass (no CPU round-trip)
+        - For TurboJPEG: pinned memory async transfer
+        """
+        if not isinstance(image, torch.Tensor):
+            raise TypeError("encode_fast requires a torch.Tensor input")
+        
+        if not image.is_cuda:
+            # CPU tensor - use regular encode path
+            return self.encode(image, quality=quality, jpeg_subsample=jpeg_subsample)
+        
+        # For GPU tensors, use GPU backend if available
+        # The C++ code handles all preprocessing on GPU
+        if self._gpu_available:
+            return self._gpu.encode(image, quality=quality, pixel_format=TJPF_RGB)
+        else:
+            # Fall back to CPU with fast pinned memory path
+            # This still does GPU-side preprocessing if GPU backend init is available
+            prepared = self._prepare_image_for_cpu(image)
+            return self._cpu.encode(
+                prepared,
+                quality=quality,
+                pixel_format=TJPF_RGB,
+                jpeg_subsample=jpeg_subsample,
+            )
     
     def decode(
         self,

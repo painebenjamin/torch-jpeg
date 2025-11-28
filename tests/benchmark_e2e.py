@@ -29,7 +29,7 @@ import torch
 from PIL import Image
 
 import torchjpeg
-from torchjpeg import JPEG, TJPF_RGB, TJPF_BGR
+from torchjpeg import JPEG, TorchJPEG, TJPF_RGB, TJPF_BGR
 
 
 # =============================================================================
@@ -151,11 +151,17 @@ def encode_turbojpeg(jpeg: JPEG, tensor: torch.Tensor, quality: int) -> bytes:
 
 
 def encode_nvjpeg(jpeg: JPEG, tensor: torch.Tensor, quality: int) -> bytes:
-    """nvJPEG encoding: GPU bfloat16 CHW -> nvJPEG (handles conversion internally) -> JPEG bytes"""
-    # nvJPEG can take CHW float tensor directly
-    # Convert bfloat16 to float32 (nvJPEG doesn't support bfloat16 directly)
-    img = tensor.float()
-    return jpeg.encode(img, quality=quality, pixel_format=TJPF_RGB)
+    """nvJPEG encoding: GPU bfloat16 CHW -> nvJPEG (handles conversion internally) -> JPEG bytes
+    
+    NOTE: The underlying C++ code now performs optimized GPU-side preprocessing:
+    - All dtype conversion (bfloat16 -> float32 -> uint8) happens on GPU
+    - CHW -> HWC permutation on GPU
+    - RGB -> BGR conversion on GPU
+    - Direct GPU buffer pass to nvJPEG (no CPU round-trip)
+    """
+    # nvJPEG can take CHW float tensor directly (including bfloat16!)
+    # The C++ code handles all conversion on GPU now
+    return jpeg.encode(tensor, quality=quality, pixel_format=TJPF_RGB)
 
 
 def encode_turbojpeg_optimized(jpeg: JPEG, tensor: torch.Tensor, quality: int) -> bytes:
@@ -171,10 +177,24 @@ def encode_turbojpeg_optimized(jpeg: JPEG, tensor: torch.Tensor, quality: int) -
 
 
 def encode_nvjpeg_optimized(jpeg: JPEG, tensor: torch.Tensor, quality: int) -> bytes:
-    """nvJPEG with tensor already on GPU - minimal conversion."""
-    # Keep on GPU, just convert dtype
-    img = tensor.float()
-    return jpeg.encode(img, quality=quality, pixel_format=TJPF_RGB)
+    """nvJPEG with tensor already on GPU - minimal conversion.
+    
+    This is now effectively the same as encode_nvjpeg since the C++ code
+    handles all preprocessing on GPU.
+    """
+    # Keep on GPU, the C++ code handles all conversion
+    return jpeg.encode(tensor, quality=quality, pixel_format=TJPF_RGB)
+
+
+def encode_torchjpeg_fast(torchjpeg_inst: TorchJPEG, tensor: torch.Tensor, quality: int) -> bytes:
+    """TorchJPEG.encode_fast - optimized path for GPU tensors.
+    
+    Uses:
+    - GPU-side preprocessing (all dtype/format conversion on GPU)
+    - Direct nvJPEG encoding OR pinned memory transfer to TurboJPEG
+    - Automatic backend selection
+    """
+    return torchjpeg_inst.encode_fast(tensor, quality=quality)
 
 
 # =============================================================================
@@ -248,6 +268,7 @@ def run_benchmarks():
     
     # Initialize codecs
     jpeg_cpu = JPEG(device="cpu")
+    torchjpeg_smart = TorchJPEG()  # Smart codec for encode_fast testing
     
     gpu_available = False
     jpeg_gpu = None
@@ -267,6 +288,7 @@ def run_benchmarks():
     }
     if gpu_available:
         results["nvJPEG (GPU)"] = []
+        results["TorchJPEG.fast"] = []
     
     results_with_base64 = {
         "PIL + base64": [],
@@ -349,6 +371,15 @@ def run_benchmarks():
             )
             results["nvJPEG (GPU)"].append(median)
             print(f"  nvJPEG (GPU):     {median:7.3f} ms (min={min_t:.3f}, max={max_t:.3f})")
+            
+            # TorchJPEG.encode_fast
+            median, min_t, max_t = benchmark_method(
+                "TorchJPEG.fast",
+                lambda: encode_torchjpeg_fast(torchjpeg_smart, tensor, JPEG_QUALITY),
+                BENCHMARK_ITERATIONS
+            )
+            results["TorchJPEG.fast"].append(median)
+            print(f"  TorchJPEG.fast:   {median:7.3f} ms (min={min_t:.3f}, max={max_t:.3f})")
         
         # Benchmark: Full pipeline with base64
         print(f"\nFull Pipeline (JPEG + base64 encoding):")
@@ -416,6 +447,7 @@ def create_plot(results, results_with_base64, resolution_labels, system_info):
         "OpenCV": "#3498db",
         "TurboJPEG (CPU)": "#2ecc71",
         "nvJPEG (GPU)": "#9b59b6",
+        "TorchJPEG.fast": "#f39c12",
         "PIL + base64": "#e74c3c",
         "OpenCV + base64": "#3498db",
         "TurboJPEG + base64": "#2ecc71",

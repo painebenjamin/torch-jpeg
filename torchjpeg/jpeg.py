@@ -310,7 +310,11 @@ class JPEG:
         quality: int,
         pixel_format: int,
     ) -> bytes:
-        """Encode using GPU backend."""
+        """Encode using GPU backend.
+        
+        For GPU tensors, the C++ code now handles all preprocessing on GPU
+        and passes directly to nvJPEG, avoiding CPU round-trips.
+        """
         # Handle numpy array
         if isinstance(image, np.ndarray):
             # Assume HWC format, convert to tensor
@@ -331,6 +335,39 @@ class JPEG:
             pass
         
         return self._gpu_instance.encode(image, quality)
+    
+    def prepare_for_cpu_encode(
+        self,
+        image: torch.Tensor,
+    ) -> np.ndarray:
+        """Convert GPU tensor to CPU numpy array using optimized pinned memory path.
+        
+        This method is useful when you have a GPU tensor but want to use the CPU
+        (TurboJPEG) backend for encoding. It uses pinned memory for fast GPU->CPU
+        transfer and performs all dtype conversion on the GPU.
+        
+        Parameters
+        ----------
+        image : torch.Tensor
+            CHW float tensor on GPU in [0, 1] or [-1, 1] range, or uint8 tensor.
+        
+        Returns
+        -------
+        numpy.ndarray
+            HWC uint8 array ready for TurboJPEG encoding.
+        
+        Notes
+        -----
+        This method requires the GPU backend to be available.
+        """
+        if not self._check_gpu_available():
+            raise RuntimeError("GPU backend required for prepare_for_cpu_encode")
+        
+        if self._gpu_instance is None:
+            # Initialize GPU backend if not already done
+            self._init_gpu()
+        
+        return self._gpu_instance.prepare_for_cpu_encode(image)
     
     def read(self, path: Union[str, Path], pixel_format: int = TJPF_RGB, **kwargs) -> torch.Tensor:
         """
